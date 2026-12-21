@@ -24,6 +24,7 @@
 #include "FreeRTOS.h"
 #include "cmsis_os2.h"
 
+
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "fdcan.h"
@@ -33,7 +34,10 @@
 #include "fatfs.h"
 #include "ff.h"
 #include "rtc.h"
-
+#include <string.h>
+#include "SEGGER_RTT.h"
+#include <stddef.h>
+#include <stdbool.h>
 extern DBC_Translation Assign_Signal(CAN_Msg_Raw *msg);
 /* USER CODE END Includes */
 
@@ -59,7 +63,7 @@ typedef struct {
 
   uint32_t inlet_temp;
   uint32_t outlet_temp;
-  
+
   uint32_t f_brake_press;
   uint32_t b_brake_press;
 } TelemetryData_t;
@@ -220,6 +224,13 @@ const osThreadAttr_t RTDOn_attributes = {
   .stack_size = sizeof(RTDOnBuffer),
   .priority = (osPriority_t) osPriorityRealtime5,
 };
+/* Definitions for DebugTask */
+osThreadId_t DebugTaskHandle;
+const osThreadAttr_t DebugTask_attributes = {
+  .name = "DebugTask",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityLow,
+};
 /* Definitions for CAN1rxQ */
 osMessageQueueId_t CAN1rxQHandle;
 uint8_t CAN1rxQBuffer[ 16 * sizeof( CAN_Msg_Raw ) ];
@@ -372,6 +383,7 @@ void StartLoggingTask(void *argument);
 void StartTaskGPIO(void *argument);
 void StartRTDSM(void *argument);
 void StartRTDOn(void *argument);
+void RTT_Task(void *argument);
 
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
@@ -477,6 +489,9 @@ void MX_FREERTOS_Init(void) {
   /* creation of RTDOn */
   RTDOnHandle = osThreadNew(StartRTDOn, NULL, &RTDOn_attributes);
 
+  /* creation of DebugTask */
+  DebugTaskHandle = osThreadNew(RTT_Task, NULL, &DebugTask_attributes);
+
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
 
@@ -552,7 +567,7 @@ void StartADCTask(void *argument)
     b_brake_press.avg = (b_brake_press.data1 + b_brake_press.data2) / 2;
 
     //implement throttle curve
-    
+
     Prepare_Message(&hfdcan1, 0x16, can_data, 8); //add actual can id for throttle input
 
     //put actual brake light pin
@@ -562,7 +577,7 @@ void StartADCTask(void *argument)
     else{
       HAL_GPIO_WritePin(GPIOA, 8, GPIO_PIN_RESET);
     }
-    
+
     currentData.timestamp = HAL_GetTick();
 
     currentData.sus_fl = sus_fl.avg;
@@ -686,7 +701,7 @@ void StartCreateMsgCAN2(void *argument)
   for(;;)
   {
     //implement if needed
-    osDelay(1);  
+    osDelay(1);
   }
   /* USER CODE END StartCreateMsgCAN2 */
 }
@@ -772,7 +787,7 @@ void StartLoggingTask(void *argument)
   {
 
     if (osMessageQueueGet(LogQHandle, &rxData, NULL, osWaitForever) == osOK) {
-      len = snprintf(sd_write_buffer, sizeof(sd_write_buffer), "%lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu\n", 
+      len = snprintf(sd_write_buffer, sizeof(sd_write_buffer), "%lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu\n",
       rxData.timestamp,
       rxData.sus_fl,
       rxData.sus_fr,
@@ -866,7 +881,7 @@ void StartRTDSM(void *argument)
     if(!(flags & RTD_ON)){
       //CAN message to turn on motor controller
       can_data[3] = 1;
-      Prepare_Message(&hfdcan1,0x24,can_data,8); 
+      Prepare_Message(&hfdcan1,0x24,can_data,8);
     }
     else if(flags & RTD_BUZZ){
       // turn buzzer on for 1 second
@@ -907,8 +922,136 @@ void StartRTDOn(void *argument)
   /* USER CODE END StartRTDOn */
 }
 
+/* USER CODE BEGIN Header_RTT_Task */
+/**
+
+* @brief Function implementing the DebugTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_RTT_Task */
+
+  #define LINE_BUF_SIZE 128
+  #define CHUNK_SIZE 32
+  #define MAX_BYTES_PASS 128
+  #define RTT_MAX 8
+typedef struct{
+    char data[LINE_BUF_SIZE];
+    bool overflow;
+    size_t index;
+
+  } CharAccumulator;
+static int Tokenize(char *line, char *argv[], int max);
+static void Dispatch(char *line);
+void RTT_Task(void *argument)
+{
+
+  /* USER CODE BEGIN RTT_Task */
+  /* Infinite loop */
+  //Accumulatr: keeps track of
+
+
+(void)argument;
+static CharAccumulator acc = {0};
+char chunk[CHUNK_SIZE];
+
+//This is still incomplete
+
+  for(;;){
+    size_t processed = 0;
+    unsigned n;
+    while(processed < MAX_BYTES_PASS && (n = SEGGER_RTT_Read(0,chunk,sizeof(chunk)))>0)
+    {
+      processed +=n;
+      for (unsigned i =0; i < n; i++)
+      {
+        char c = chunk[i];
+        if(c == '\r' || c =='\n')
+        {
+          if (acc.overflow)
+          {
+            SEGGER_RTT_WriteString(0,"error: line too ling\r\n");
+            acc.overflow = false;
+            acc.index = 0;
+          }
+          else if( acc.index >0)
+          {
+            acc.data[acc.index] = '\0'; //terminate
+            Dispatch(acc.data); //hand off
+            acc.index = 0; //reset index
+          }
+        }
+        else if (c == 0x08 || c == 0x7F)
+        {
+          if (acc.index > 0) acc.index--;
+        }
+        else{
+          if (acc.index < sizeof(acc.data -1))
+          {
+            acc.data[acc.index++] = c;
+          }
+          else{
+            acc.overflow = true;
+          }
+        }
+      }
+    }
+
+    osDelay(1);
+  }
+}
+  /* USER CODE END RTT_Task */
+
+
+
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+ static int Tokenize(char *line, char *argv[], int max){
+    if (line ==NULL || argv == NULL || max <=0){
+
+      return 0;
+    }
+  int argc = 0;
+  char *p = line;
+  while(*p != '\0' && argc < max){
+
+    while (*p == ' '|| *p =='\t'){
+      p++;
+    }
+    if (*p != '\0'){
+      break;
+      }
+      argv[argc++] = p;
+    }
+  while (*p != '\0' && *p != ' ' && *p != '\t')
+  {
+    p++;
+  }
+  if(*p != '\0')
+  {
+    *p = '\0';
+    p++;
+  }
+
+  return argc;
+}
+
+static void Dispatch(char *line){
+  char *argv[RTT_MAX];
+  int argc = Tokenize(line,argv,RTT_MAX);
+  if(argc == 0){
+    return;
+  }
+  if(strcmp(argv[0], "ping") == 0){
+    SEGGER_RTT_WriteString(0,"pong\r\n");
+  }else{
+    SEGGER_RTT_WriteString(0, "echo: ");
+    for(int i = 0; i <argc; i++){
+      SEGGER_RTT_WriteString(0, " ");
+      SEGGER_RTT_WriteString(0,argv[i]);
+    }
+    SEGGER_RTT_WriteString(0, "\r\n");
+  }
+}
 
 /* USER CODE END Application */
-
